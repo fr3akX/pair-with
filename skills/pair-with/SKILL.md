@@ -267,7 +267,7 @@ hc run --bg --no-parent --keep --name pair-supervisor --cwd "$PWD" --label pair.
 
 **One round.** The supervisor acts on its own, so it never asks a question or waits for an answer.
 
-1. Read: `pair.py status`; `<address of name>` for each agent, as **Starting a run** step 5 defines it; for each, `hc get <address>` (`.status`) and `hc read <address> --lines 60`; `ps -Ao pid,etime,command` filtered to `pair.py` and the repo's check commands; the log below.
+1. Read: `pair.py status`; `<address of name>` for each agent, as **Starting a run** step 5 defines it; for each, `hc get <address>` (`.status.state`) and `hc read <address> --lines 60`; `ps -Ao pid,etime,command` filtered to `pair.py` and the repo's check commands; the log below.
 2. Decide whether each agent is **stalled**. It is only if all of these are true: `hc get` shows its state `idle` or `done` (`done` is a turn that ended unwatched), its pane shows a finished turn at an empty prompt, no background shell or task of its is running, and no `pair.py` process of its is running. Waiting on `next`, a long check, or a silent hour isn't a stall. An agent paused by a usage limit isn't stalled until the limit resets.
 3. Act, using only these:
    - **A stalled agent with work left in `status`:** `hc send <address> "Continue the pair-with loop as agent '<name>'. Go straight to The loop."` without `--wait` or `--if` (`--if idle` refuses a `done` agent), at most twice per agent per item, counted from the log. After that, record it for the user.
