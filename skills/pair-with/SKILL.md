@@ -27,14 +27,18 @@ You are the first agent unless your prompt names you as joining a run.
 2. If `doctor` reports `problems`, show them to the user and stop. Show `warnings` too, then continue. If it reports it can't write to the git directory, see **Permissions**.
 3. If the user named an issue or described work that has no items yet, do **Turning an issue into items**, then run `doctor` again. If they named an outcome with no fixed end, such as reaching parity, also do **Running toward a goal**. If they named no work and the backlog has no items, ask what to work on.
 4. Your agent name is the settings key whose `kind` matches you (`claude` or `codex`). If the user asked to pair with your own kind, tell them a run needs one of each, and stop.
-5. Start the other agent, using the args from **Choosing the other agent**. If `HC_TERMINAL_ID` isn't set, stop and tell the user this skill must be started inside a herdr-core terminal. Label yourself too, so every agent of the run can be found by name. The `herdr.space`/`herdr.tab` labels put the new agent in a pane of your tab, and its prompt goes in as its first message.
+5. Close the previous run's agents, then start the other agent. If `HC_TERMINAL_ID` isn't set, stop and tell the user this skill must be started inside a herdr-core terminal. Every agent of a run carries two labels: `pair.agent=<name>` and `pair.repo=<git common dir>`, so agents of other repos and other machines are never mistaken for this run's. Any agent of this repo is addressed as `$(hc ls --json --label pair.agent=<name> --label pair.repo="$R" | jq -r '.terminals[0].address')`, written `<address of name>` below, with `R=$(git rev-parse --path-format=absolute --git-common-dir)`.
+
+   **Close the previous run's agents first.** Each run gets a fresh other agent and, if asked for, a fresh supervisor. One left from an earlier run in this repo is closed, never kept beside the new one or renamed. For the other agent's name and `supervisor`, look up `<address of name>`. If one is found and `pair.py status` shows nothing `active`, close it with `hc kill <address>` and then `hc rm <address>`. If `status` shows work `active`, the earlier run isn't over: stop and tell the user.
+
+   Then start the other agent, using the args from **Choosing the other agent**. The `herdr.space`/`herdr.tab` labels put the new agent in a pane of your tab, and its prompt goes in as its first message.
    ```bash
+   R=$(git rev-parse --path-format=absolute --git-common-dir)
    L=$(hc get "$HC_TERMINAL_ID" | jq -r '"--label herdr.space=\(.labels["herdr.space"]) --label herdr.tab=\(.labels["herdr.tab"])"')
-   hc label "$HC_TERMINAL_ID" pair.agent=<your name>
-   hc run --bg --no-parent --keep --name pair-<name> --cwd "$PWD" --label pair.agent=<name> $L -- <kind> <args> "Use the pair-with skill. You are joining a run as agent '<name>'. Go straight to The loop."
+   hc label "$HC_TERMINAL_ID" pair.agent=<your name> pair.repo="$R"
+   hc run --bg --no-parent --keep --name pair-<name> --cwd "$PWD" --label pair.agent=<name> --label pair.repo="$R" $L -- <kind> <args> "Use the pair-with skill. You are joining a run as agent '<name>'. Go straight to The loop."
    ```
-   Don't wait for it: you start working straight away too. If `hc run` fails or `hc get pair-<name>` doesn't show it `live`, stop and tell the user.
-   Any agent of the run is addressed by its label: `$(hc ls --json --label pair.agent=<name> | jq -r '.terminals[0].address')`, written `<address of name>` below.
+   Always use the name `pair-<name>`, never a variant of it. Don't wait for it: you start working straight away too. If `hc run` fails or `hc get pair-<name>` doesn't show it `live`, stop and tell the user.
 6. If the user asked for a supervisor, such as "pair with codex astra high, supervised", start it as **Supervising a run** describes. Older requests may say "watched"; treat them the same.
 7. Go to **The loop**.
 
@@ -257,17 +261,18 @@ A supervisor is an optional third agent that keeps an unattended run moving. It 
 
 ```bash
 L=$(hc get "$HC_TERMINAL_ID" | jq -r '"--label herdr.space=\(.labels["herdr.space"]) --label herdr.tab=\(.labels["herdr.tab"])"')
-hc run --bg --no-parent --keep --name pair-supervisor --cwd "$PWD" --label pair.agent=supervisor $L -- claude <supervisor args> "/loop <every_minutes>m Use the pair-with skill as this run's supervisor. Do one round of Supervising a run."
+R=$(git rev-parse --path-format=absolute --git-common-dir)
+hc run --bg --no-parent --keep --name pair-supervisor --cwd "$PWD" --label pair.agent=supervisor --label pair.repo="$R" $L -- claude <supervisor args> "/loop <every_minutes>m Use the pair-with skill as this run's supervisor. Do one round of Supervising a run."
 ```
 
 **One round.** The supervisor acts on its own, so it never asks a question or waits for an answer.
 
-1. Read: `pair.py status`; `hc ls --json --label pair.agent=<name>` for each agent; for each, `hc get <address>` (`.status.state`) and `hc read <address> --lines 60`; `ps -Ao pid,etime,command` filtered to `pair.py` and the repo's check commands; the log below.
+1. Read: `pair.py status`; `<address of name>` for each agent, as **Starting a run** step 5 defines it; for each, `hc get <address>` (`.status`) and `hc read <address> --lines 60`; `ps -Ao pid,etime,command` filtered to `pair.py` and the repo's check commands; the log below.
 2. Decide whether each agent is **stalled**. It is only if all of these are true: `hc get` shows its state `idle` or `done` (`done` is a turn that ended unwatched), its pane shows a finished turn at an empty prompt, no background shell or task of its is running, and no `pair.py` process of its is running. Waiting on `next`, a long check, or a silent hour isn't a stall. An agent paused by a usage limit isn't stalled until the limit resets.
 3. Act, using only these:
    - **A stalled agent with work left in `status`:** `hc send <address> "Continue the pair-with loop as agent '<name>'. Go straight to The loop."` without `--wait` or `--if` (`--if idle` refuses a `done` agent), at most twice per agent per item, counted from the log. After that, record it for the user.
    - **An agent paused on an approval prompt:** approve once, never with an "always allow" option, but only for ordinary build, test, git or file work inside the repo or its worktrees for its item. Leave the prompt alone and record it if it deletes anything outside its worktree, pushes, deploys, uses credentials, touches anything named in `off_limits`, or does anything you can't tell.
-   - **An agent's process or pane is gone:** start one replacement as **Starting a run** step 5 does, with the prompt above. Do this once per agent per day, and only after checking that no agent with that name is alive.
+   - **An agent's process or pane is gone:** start one replacement as **Starting a run** step 5 does, with the prompt above and both labels. Do this once per agent per day, and only after checking that `<address of name>` finds no live agent.
    - **An agent breaking a testing rule its pane shows:** send one reminder with `hc send <address> "<text>"`, without `--wait` or `--if`, once per reminder per item, counted from the log. Never send one while the agent is waiting on an approval prompt. Use only these texts:
      - when it reruns a whole set of tests or workflows after a fix that touched only some of them: "Reminder from the skill: after a small fix, rerun only what that fix affects, not the whole set."
      - when a smoke item adds regression tests, retakes recorded results or changes what triggers the full suite: "Reminder from the skill: a smoke item adds no regression tests, retakes no recorded results and doesn't change what triggers the full suite."
@@ -308,6 +313,7 @@ An agent that stopped because the run is paused isn't stalled. Never run `pause`
 | "This failing check is unrelated to the change" | The merge will still refuse. Fix it or escalate |
 | "I'll run the full check before submitting, to be safe" | The merge runs it. Test what you changed and submit |
 | "I'll narrow the check so this merge goes faster" | Never. Narrow your own test runs, not the gate |
+| "The old agent is still there, I'll start the new one as `pair-<name>-2`" | Close the old one with `hc kill` and `hc rm`, then start `pair-<name>` |
 | "A small direct commit to main is fine" | Only `pair.py merge` lands work |
 | "The Mac needs disk space, I'll clear old builds" | Delete nothing. Low disk goes to the user |
 | "As the supervisor, I can settle this escalation" | Never. The supervisor unblocks; decisions stay with the user |
