@@ -1010,6 +1010,15 @@ class Pairs(MachineSetup, Base):
         self.assertTrue(out["warnings"])          # push_after_merge was forced off
         self.assertEqual(repo.git("status", "--porcelain"), "M .backlog-duo.toml")  # home is excluded
 
+    def test_quoted_push_after_merge_is_forced_off_too(self):
+        repo = self.repo()
+        top = repo.root / ".backlog-duo.toml"
+        top.write_text('"push_after_merge" = true\n' + top.read_text())
+        code, out = repo.pair("new-pair", "app")
+        self.assertEqual(code, 0, out)
+        import tomllib
+        self.assertFalse(tomllib.loads(Path(out["settings"]).read_text())["push_after_merge"])
+
     def test_new_pair_refuses_bad_or_existing_name(self):
         repo = self.repo()
         self.assertEqual(repo.pair("new-pair", "App")[0], 2)
@@ -1191,6 +1200,50 @@ class Landing(Base):
         self.assertEqual(code, 0, out)
         self.assertEqual(repo.git("show", "main:server/a.txt"), "changed")
         self.assertEqual(repo.git("ls-tree", "main", "server/FAIL"), "")
+
+    def test_pair_flag_works_after_the_command(self):
+        repo = self.repo()
+        home = self.merged_pair(repo)
+        self.assertEqual(repo.pair("status", "--pair", "app")[0], 0)
+        code, out = repo.pair("land", "--pair", "app")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(repo.git("rev-parse", "main^2"), repo.git("rev-parse", "pair/app"))
+
+    def test_relanding_after_main_moved_keeps_main_first(self):
+        repo = self.repo()
+        home = self.merged_pair(repo)
+        (repo.root / "server/FAIL").write_text("x\n")
+        repo.git("add", ".")
+        repo.git("commit", "-qm", "break")
+        self.assertEqual(repo.pair("land", cwd=home)[0], 1)
+        repo.git("rm", "-q", "server/FAIL")
+        repo.git("commit", "-qm", "main fixed itself")
+        code, out = repo.pair("land", cwd=home)
+        self.assertEqual(code, 0, out)
+        first_parents = repo.git("log", "--first-parent", "--format=%s", "main").splitlines()
+        self.assertEqual(first_parents[1:], ["main fixed itself", "break", "base"])
+
+    def test_abort_drops_a_landing_and_the_next_land_takes_a_fresh_snapshot(self):
+        repo = self.repo()
+        home = self.merged_pair(repo)
+        (repo.root / "server/FAIL").write_text("x\n")
+        repo.git("add", ".")
+        repo.git("commit", "-qm", "break")
+        self.assertEqual(repo.pair("land", cwd=home)[0], 1)
+        repo.item("two", touches="web/**", pair="app")
+        repo.do_item("claude", "web/a.txt", pair="app")
+        repo.next("codex", pair="app")
+        self.assertEqual(repo.pair("merge", "two", "--agent", "codex", cwd=home)[0], 0)
+        _, out = repo.pair("land", cwd=home)              # resumes the old landing
+        self.assertEqual(out.get("pair_ahead_by"), 2)     # two's item file commit and its work
+        code, out = repo.pair("land", "--abort", cwd=home)
+        self.assertEqual(code, 0, out)
+        self.assertFalse((home / ".backlog-duo-land").exists())
+        repo.git("rm", "-q", "server/FAIL")
+        repo.git("commit", "-qm", "main fixed itself")
+        code, out = repo.pair("land", cwd=home)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(repo.git("show", "main:web/a.txt"), "changed")
 
     def test_land_needs_a_pair(self):
         repo = self.repo()

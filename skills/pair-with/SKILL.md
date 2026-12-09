@@ -55,18 +55,23 @@ A pair is a separate run in the same repo, such as one on the app and one on the
 | Settings | the `settings` path `new-pair` prints, in the git common dir; edited in place, never committed |
 | Items and briefs | `docs/backlog/<p>/` and `docs/backlog/<p>/briefs/`, committed on `pair/<p>` |
 
-**Starting one.** When the user names a pair, such as "pair with codex on app", `cd` to its home. If it doesn't exist, run `pair.py new-pair <p>`. It creates the branch and home from the main branch and copies the repo's settings, pointed at `pair/<p>`. Then do **First-time setup** against the settings file it prints, from the home, with the user's approval. Then follow **Starting a run** from the home.
+**Starting one.** When the user names a pair, such as "pair with codex on app", `cd` to its home. If it doesn't exist, run `pair.py new-pair <p>`. It creates the branch and home from the main branch and copies the repo's settings, pointed at `pair/<p>`. Then do **First-time setup** against the settings file it prints, from the home, with the user's approval. Then follow **Starting a run** from the home. Each pair needs its own session: if you're already an agent of a run, tell the user to start the new pair from a new terminal, and don't start it yourself.
 
 **Inside a pair**, pass `--pair <p>` to every `pair.py` call. Wherever this skill says the main branch, read `pair/<p>`. Wherever it says `docs/backlog/`, read `docs/backlog/<p>/`, including `plan-batch` items' `touches: docs/backlog/<p>/**`. The supervisor's log is `<git common dir>/backlog-duo/pairs/<p>/supervisor.log`.
 
-**Landing.** Only when the user asks to land a pair, run `pair.py land --pair <p>` with the user present. It takes a snapshot of `pair/<p>`, merges it into the main branch in `.backlog-duo-land/` inside the home, runs the checks the change triggers, and fast-forwards the main branch. The pair's agents keep working while it does, and it doesn't push. Exit codes:
+**Landing.** Only when the user asks to land a pair, run `pair.py land --pair <p>` from the pair's home, never from inside `.backlog-duo-land/`, with the user present. It takes a snapshot of `pair/<p>`, merges it into the main branch in `.backlog-duo-land/` inside the home, runs the checks the change triggers, and fast-forwards the main branch. The pair's agents keep working while it does, and it doesn't push. Exit codes:
 
 | Exit | Meaning | Do this |
 |---|---|---|
 | 0 | Landed, or `nothing_to_land` | Tell the user what landed and which items were `in_flight` and so weren't included |
 | 1 | A check failed | Fix it with commits in `.backlog-duo-land/`, then land again |
 | 5 | Conflict, or the main branch moved | Resolve `conflicts` with the user and commit in `.backlog-duo-land/`, then land again. Without conflicts, land again |
+| 2 | Setup problem | Tell the user the message |
+| 3 or 4 | Test machine unavailable or low on disk | Tell the user. Delete nothing. Land again later |
+| 6 | The main branch's checkout blocks the fast-forward, such as uncommitted edits there | Tell the user, then land again |
 | 7 | Another landing of this pair is running | Wait for it |
+
+A landing that stopped keeps its first snapshot when it's run again. If the result says `resumed` with `pair_ahead_by` above 0, the pair has merged more since, and that work won't be included: tell the user. If the user wants the current state instead, or gives up on a landing, run `pair.py land --pair <p> --abort`, then land again.
 
 Fixes made while landing reach the main branch but not `pair/<p>`, and the pair never gets the main branch's other changes. Tell the user so when a landing needed fixes.
 
@@ -144,7 +149,7 @@ Use this when the user asks to re-prioritize the work, or to pause a run and re-
 2. **List what's left.** In a goal run, list the units the brief measures progress by, such as checklist rows that aren't done. Otherwise list the open items. For each, give what's left in one to three lines and what it needs done first: an item's `depends`, or for goal units, the dependencies you read from the evidence. Mark anything only the user can do.
 3. **The user picks.** P0 first, then P1. Everything else is P3. Then raise every dependency of a P0 or P1 entry to that entry's level, and their dependencies in turn. Show the user what moved up and which entry moved it. Where your harness can publish an interactive page, offer one with a P0/P1/P3 switch on each entry that raises dependencies as the user clicks. Otherwise use a table. Make the changes they ask for before writing anything.
 4. **Record it** once `status` shows nothing active. Approval covers one commit on the main branch, made as **Turning an issue into items** step 6 says. Set `priority: P0` or `priority: P1` on each open item the user ranked that way; P3 items need no field. In a goal run, the entries are usually units with no item yet, so also add a dated `## Priorities` section to the goal brief that lists P0, P1 and P3, marks which entries moved up and why, and gives any reasons the user stated. Planners turn that section into items.
-5. **Resume.** Run `pair.py resume`, then prompt each agent with `hc send <address of name> "Continue the pair-with loop as agent '<name>'. Go straight to The loop."`.
+5. **Resume.** Run `pair.py resume`, then prompt each agent with `hc send <address of name> "Continue the pair-with loop as agent '<name>'. Go straight to The loop."`. In a pair, say "...as agent '<name>' of pair '<p>'..." instead.
 
 `next` claims items by priority, P0 first, then by `added`. An item counts at the highest priority of anything that depends on it, so a P0 item's prerequisites run before other P1 work.
 
@@ -293,14 +298,16 @@ R=$(git rev-parse --path-format=absolute --git-common-dir)
 hc run --bg --no-parent --keep --name <hc name of supervisor> --cwd "$PWD" --label pair.agent=supervisor --label pair.repo="$R" --label pair.run=<run> $L -- claude <supervisor args> "/loop <every_minutes>m Use the pair-with skill as this run's supervisor. Do one round of Supervising a run."
 ```
 
+In a pair, the prompt says "...as the supervisor of pair '<p>'..." instead. The supervisor uses `<p>` as `<run>`, and `default` when its prompt names no pair.
+
 **One round.** The supervisor acts on its own, so it never asks a question or waits for an answer.
 
 1. Read: `pair.py status`; `<address of name>` for each agent, as **Starting a run** step 5 defines it; for each, `hc get <address>` (`.status.state`) and `hc read <address> --lines 60`; `ps -Ao pid,etime,command` filtered to `pair.py` and the repo's check commands; the log below.
 2. Decide whether each agent is **stalled**. It is only if all of these are true: `hc get` shows its state `idle` or `done` (`done` is a turn that ended unwatched), its pane shows a finished turn at an empty prompt, no background shell or task of its is running, and no `pair.py` process of its is running. Waiting on `next`, a long check, or a silent hour isn't a stall. An agent paused by a usage limit isn't stalled until the limit resets.
 3. Act, using only these:
-   - **A stalled agent with work left in `status`:** `hc send <address> "Continue the pair-with loop as agent '<name>'. Go straight to The loop."` without `--wait` or `--if` (`--if idle` refuses a `done` agent), at most twice per agent per item, counted from the log. After that, record it for the user.
+   - **A stalled agent with work left in `status`:** `hc send <address> "Continue the pair-with loop as agent '<name>'. Go straight to The loop."`, naming the pair as **Re-prioritizing** step 5 does, without `--wait` or `--if` (`--if idle` refuses a `done` agent), at most twice per agent per item, counted from the log. After that, record it for the user.
    - **An agent paused on an approval prompt:** approve once, never with an "always allow" option, but only for ordinary build, test, git or file work inside the repo or its worktrees for its item. Leave the prompt alone and record it if it deletes anything outside its worktree, pushes, deploys, uses credentials, touches anything named in `off_limits`, or does anything you can't tell.
-   - **An agent's process or pane is gone:** start one replacement as **Starting a run** step 5 does, with the prompt above and both labels. Do this once per agent per day, and only after checking that `<address of name>` finds no live agent.
+   - **An agent's process or pane is gone:** start one replacement as **Starting a run** step 5 does, with the prompt above and the three labels from that step. Do this once per agent per day, and only after checking that `<address of name>` finds no live agent.
    - **An agent breaking a testing rule its pane shows:** send one reminder with `hc send <address> "<text>"`, without `--wait` or `--if`, once per reminder per item, counted from the log. Never send one while the agent is waiting on an approval prompt. Use only these texts:
      - when it reruns a whole set of tests or workflows after a fix that touched only some of them: "Reminder from the skill: after a small fix, rerun only what that fix affects, not the whole set."
      - when a smoke item adds regression tests, retakes recorded results or changes what triggers the full suite: "Reminder from the skill: a smoke item adds no regression tests, retakes no recorded results and doesn't change what triggers the full suite."

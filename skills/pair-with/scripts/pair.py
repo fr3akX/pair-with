@@ -1093,11 +1093,18 @@ def land_locked(ctx, target, land):
         return 5, {"ok": False, "worktree": str(land),
                    "message": f"commit the merge in {land}, then land again"}
     require_clean(land)
-    for ref, message in ((landing["sha"], f"Land pair {ctx.pair}"),
-                         (target, f"Merge {target} into landing of pair {ctx.pair}")):
+    if not is_ancestor(target, "HEAD", land):
+        # Main moved: rebuild the landing on top of it, so main stays the first parent.
+        previous = git("rev-parse", "HEAD", cwd=land)
+        git("checkout", "--quiet", "--detach", target, cwd=land)
+        merges = [previous]
+    else:
+        merges = [landing["sha"]]
+    for ref in merges:
         if is_ancestor(ref, "HEAD", land):
             continue
-        proc = run(["git", "merge", "--quiet", "--no-ff", "--no-edit", "-m", message, ref], cwd=land)
+        proc = run(["git", "merge", "--quiet", "--no-ff", "--no-edit", "-m",
+                    f"Land pair {ctx.pair}", ref], cwd=land)
         if proc.returncode:
             conflicts = git("diff", "--name-only", "--diff-filter=U", cwd=land).splitlines()
             if conflicts:
@@ -1134,12 +1141,32 @@ def land_locked(ctx, target, land):
                "warnings": warnings}
 
 
-def cmd_land(ctx, _args):
+def abort_landing(ctx, land):
+    with state(ctx) as st:
+        landing = st.pop("landing", None)
+    if land.is_dir():
+        git("worktree", "remove", "--force", str(land), cwd=ctx.repo_root)
+    git("worktree", "prune", cwd=ctx.repo_root)
+    log_event(ctx, "land_abort", snapshot=(landing or {}).get("sha"))
+    return 0, {"ok": True, "aborted": bool(landing)}
+
+
+def cmd_land(ctx, args):
     if ctx.pair is None:
         raise Refused("land needs a pair: run it from the pair's home or pass --pair", code=2)
-    target = default_main(ctx.repo_root)
+    target, land = default_main(ctx.repo_root), ctx.root / LAND_DIR
     with file_lock(ctx.lock_path("land"), timeout=wait_limit(ctx), inherit=True):
-        code, report = land_locked(ctx, target, ctx.root / LAND_DIR)
+        if args.abort:
+            code, report = abort_landing(ctx, land)
+        else:
+            with state(ctx) as st:
+                resumed = (st.get("landing") or {}).get("sha")
+            code, report = land_locked(ctx, target, land)
+            if resumed:
+                # A landing resumes its first snapshot; say so if the pair has moved on since.
+                ahead = int(git("rev-list", "--count", f"{resumed}..refs/heads/{ctx.main}",
+                                cwd=ctx.root))
+                report.update(resumed=True, pair_ahead_by=ahead)
     emit(report, code)
 
 
@@ -1388,9 +1415,9 @@ def pair_settings_text(base, branch):
     top = next((i for i, line in enumerate(lines) if line.lstrip().startswith("[")), len(lines))
     found = False
     for i in range(top):
-        if re.match(r"\s*main_branch\s*=", lines[i]):
+        if re.match(r'\s*"?main_branch"?\s*=', lines[i]):
             lines[i], found = f'main_branch = "{branch}"', True
-        elif re.match(r"\s*push_after_merge\s*=\s*true\b", lines[i]):
+        elif re.match(r'\s*"?push_after_merge"?\s*=\s*true\b', lines[i]):
             lines[i] = "push_after_merge = false"
             warnings.append("push_after_merge was true in the repo's settings; a pair never "
                             "pushes its branch, so it is false here")
@@ -1425,6 +1452,9 @@ def cmd_new_pair(args):
         raise Refused(f"could not rewrite {repo_settings} for the pair: {err}", code=2)
     if parsed.get("main_branch") != branch:
         raise Refused(f"could not set main_branch in the pair's copy of {repo_settings}", code=2)
+    if parsed.get("push_after_merge"):
+        raise Refused(f"could not turn off push_after_merge in the pair's copy of {repo_settings}",
+                      code=2)
     exclude_paths(common, PAIRS_DIR, LAND_DIR, WORKTREE_DIR)
     proc = run(["git", "worktree", "add", "--quiet", "-b", branch, str(home), source], cwd=root)
     if proc.returncode:
@@ -1439,45 +1469,55 @@ def cmd_new_pair(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pair", help="the pair to serve; default: from the current directory")
+    # Also accepted after the command, as in `land --pair app`.
+    pair_flag = argparse.ArgumentParser(add_help=False)
+    pair_flag.add_argument("--pair", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     sub = parser.add_subparsers(dest="command", required=True)
-    new_pair = sub.add_parser("new-pair", help="create a separate pair on its own branch")
+
+    def add(name, **kwargs):
+        return sub.add_parser(name, parents=[pair_flag], **kwargs)
+
+    new_pair = add("new-pair", help="create a separate pair on its own branch")
     new_pair.add_argument("name")
     new_pair.add_argument("--from", dest="source", help="branch to start from; default: main")
     new_pair.set_defaults(func=None)
-    for name, func in (("doctor", cmd_doctor), ("status", cmd_status), ("resume", cmd_resume),
-                       ("land", cmd_land)):
-        sub.add_parser(name).set_defaults(func=func)
-    pause = sub.add_parser("pause", help="hold plan-batch items; --now holds every unclaimed item")
+    for name, func in (("doctor", cmd_doctor), ("status", cmd_status), ("resume", cmd_resume)):
+        add(name).set_defaults(func=func)
+    pause = add("pause", help="hold plan-batch items; --now holds every unclaimed item")
     pause.add_argument("--now", action="store_true")
     pause.set_defaults(func=cmd_pause)
-    next_cmd = sub.add_parser("next")
+    next_cmd = add("next")
     next_cmd.add_argument("--agent", required=True)
     next_cmd.add_argument("--wait-seconds", type=int, default=0)
     next_cmd.set_defaults(func=cmd_next)
     for name, func in (("submit", cmd_submit), ("check", cmd_check), ("merge", cmd_merge)):
-        command = sub.add_parser(name)
+        command = add(name)
         command.add_argument("slug")
         command.add_argument("--agent", required=True)
         command.set_defaults(func=func)
-    release = sub.add_parser("release")
+    release = add("release")
     release.add_argument("slug")
     release.add_argument("--agent")
     release.add_argument("--force", action="store_true")
     release.add_argument("--reason", required=True)
     release.set_defaults(func=cmd_release)
-    escalate = sub.add_parser("escalate")
+    escalate = add("escalate")
     escalate.add_argument("slug")
     escalate.add_argument("--agent", required=True)
     escalate.add_argument("--reason", required=True)
     escalate.set_defaults(func=cmd_escalate)
-    requeue = sub.add_parser("requeue")
+    requeue = add("requeue")
     requeue.add_argument("slug")
     requeue.add_argument("--to", choices=["open", "needs_review"], required=True)
     requeue.set_defaults(func=cmd_requeue)
-    report = sub.add_parser("report")
+    land = add("land", help="merge the pair's branch into main, when the user asks")
+    land.add_argument("--abort", action="store_true",
+                      help="drop an unfinished landing, so the next land takes a fresh snapshot")
+    land.set_defaults(func=cmd_land)
+    report = add("report")
     report.add_argument("--since", help="24h, 7d or an ISO date; default: the whole run")
     report.set_defaults(func=cmd_report)
-    setup = sub.add_parser("setup-machine")
+    setup = add("setup-machine")
     setup.add_argument("name")
     setup.set_defaults(func=cmd_setup_machine)
     args = parser.parse_args()
