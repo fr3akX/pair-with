@@ -365,7 +365,7 @@ def parse_item(slug, text):
 
 def read_backlog(ctx):
     """Items as committed on main. Uncommitted item files are deliberately invisible."""
-    listing = git("ls-tree", "--name-only", ctx.main, f"{BACKLOG_DIR}/", cwd=ctx.root)
+    listing = git("ls-tree", "--name-only", ctx.main, f"{ctx.backlog_dir}/", cwd=ctx.root)
     items = {}
     for path in listing.splitlines():
         if not path.endswith(".md"):
@@ -385,7 +385,7 @@ def item_problem(ctx, item, on_main):
         return f"priority must be one of {', '.join(PRIORITIES)}, not {item['priority']!r}"
     for dep in item["depends"]:
         if dep not in on_main and not git(
-            "log", "-1", "--format=%h", ctx.main, "--", f"{BACKLOG_DIR}/{dep}.md", cwd=ctx.root
+            "log", "-1", "--format=%h", ctx.main, "--", f"{ctx.backlog_dir}/{dep}.md", cwd=ctx.root
         ):
             return f"depends on unknown item {dep!r}"
     return None
@@ -485,7 +485,7 @@ def exclude_paths(common, *names):
 
 
 def create_worktree(ctx, slug):
-    branch, path = f"duo/{slug}", ctx.root / WORKTREE_DIR / slug
+    branch, path = f"{ctx.branch_prefix}{slug}", ctx.root / WORKTREE_DIR / slug
     if not any(tree["path"] == str(path) for tree in ctx.worktrees):
         exclude_paths(ctx.common, WORKTREE_DIR)
         if git_ok("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", cwd=ctx.root):
@@ -499,7 +499,7 @@ def item_view(ctx, slug, item, action):
     return {
         "action": action,
         "item": slug,
-        "file": f"{BACKLOG_DIR}/{slug}.md",
+        "file": f"{ctx.backlog_dir}/{slug}.md",
         "branch": item["branch"],
         "worktree": item["worktree"],
         "author": item["author"],
@@ -778,7 +778,7 @@ def run_machine_check(ctx, check, worktree, sha, log):
         return 2, f"check {check['name']} uses undefined machine {name!r}"
     wait = ctx.settings.get("machine_wait_minutes", 60) * 60
     try:
-        with file_lock(ctx.lock_path(f"machine-{name}"), timeout=wait, inherit=True):
+        with file_lock(ctx.repo_lock_path(f"machine-{name}"), timeout=wait, inherit=True):
             code, message = machine_preflight(machine)
             if code:
                 return code, message
@@ -833,7 +833,8 @@ def run_checks(ctx, slug, item, agent=None):
     """Return (exit_code, report). Fails closed on files no check or exemption covers."""
     worktree = item["worktree"]
     sha = git("rev-parse", "HEAD", cwd=worktree)
-    changed = [p for p in changed_files(ctx, item["branch"]) if not p.startswith(f"{BACKLOG_DIR}/")]
+    changed = [p for p in changed_files(ctx, item["branch"])
+               if not p.startswith(f"{ctx.backlog_dir}/")]
     checks = ctx.settings.get("checks", [])
     exempt = ctx.settings.get("no_checks_needed", [])
     selected = [c for c in checks if any(path_matches(p, w) for p in changed for w in c["when"])]
@@ -852,7 +853,7 @@ def run_checks(ctx, slug, item, agent=None):
         passed = item["checks"].get(name)
         if (passed and passed["fingerprint"] == fingerprint(ctx, check)
                 and git_ok("diff", "--quiet", passed["sha"], sha, "--", ".",
-                           f":(exclude){BACKLOG_DIR}", cwd=worktree)):
+                           f":(exclude){ctx.backlog_dir}", cwd=worktree)):
             report["skipped"].append(name)
             continue
         log = ctx.state_dir / "logs" / f"{slug}-{name}.log"
@@ -984,7 +985,7 @@ def merge_locked(ctx, args):
             raise Refused("an agent cannot merge its own work")
         item = json.loads(json.dumps(item))
     worktree, branch = item["worktree"], item["branch"]
-    item_path = f"{BACKLOG_DIR}/{args.slug}.md"
+    item_path = f"{ctx.backlog_dir}/{args.slug}.md"
 
     if rebase_in_progress(worktree):
         return 5, {"ok": False, "message": "a rebase is in progress in the worktree: finish it "
@@ -1292,7 +1293,7 @@ def cmd_doctor(ctx, _args):
         emit({"ok": False, "problems": problems, "warnings": warnings, **ctx.identity()}, 2)
     on_main = read_backlog(ctx)
     if not on_main:
-        warnings.append(f"no items committed to {BACKLOG_DIR}/ on {ctx.main}")
+        warnings.append(f"no items committed to {ctx.backlog_dir}/ on {ctx.main}")
     for slug, item in on_main.items():
         if item["worth"] == "yes":
             problem = item_problem(ctx, item, on_main)

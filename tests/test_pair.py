@@ -1,4 +1,5 @@
 """End-to-end tests for pair.py against throwaway git repos. Run: python3 -m unittest -v"""
+import fcntl
 import json
 import os
 import shutil
@@ -61,9 +62,13 @@ class Repo:
         return subprocess.run(["git", *args], cwd=cwd or self.root, env=self.env, check=True,
                               capture_output=True, text=True).stdout.strip()
 
+    def home(self, pair):
+        return self.root / ".backlog-duo-pairs" / pair if pair else None
+
     def item(self, slug, touches="server/**", worth="yes", added="2026-01-01", depends=None,
-             issue=None, priority=None):
-        folder = self.root / "docs/backlog"
+             issue=None, priority=None, pair=None):
+        tree = self.home(pair) or self.root
+        folder = tree / "docs/backlog" / (pair or "")
         folder.mkdir(parents=True, exist_ok=True)
         lines = ["---", f"worth: {worth}", f"added: {added}"]
         if touches:
@@ -75,8 +80,8 @@ class Repo:
         if priority:
             lines.append(f"priority: {priority}")
         (folder / f"{slug}.md").write_text("\n".join(lines + ["---", f"# {slug}", ""]))
-        self.git("add", ".")
-        self.git("commit", "-qm", f"add {slug}")
+        self.git("add", ".", cwd=tree)
+        self.git("commit", "-qm", f"add {slug}", cwd=tree)
 
     def pair(self, *args, cwd=None):
         proc = subprocess.run(["python3", str(HELPER), *args], cwd=cwd or self.root, env=self.env,
@@ -88,8 +93,8 @@ class Repo:
         assert code == 0, out
         return Path(out["home"])
 
-    def next(self, agent):
-        return self.pair("next", "--agent", agent)[1]
+    def next(self, agent, pair=None):
+        return self.pair("next", "--agent", agent, cwd=self.home(pair))[1]
 
     def work(self, answer, path="server/a.txt", text="changed\n"):
         tree = Path(answer["worktree"])
@@ -97,10 +102,10 @@ class Repo:
         self.git("add", ".", cwd=tree)
         self.git("commit", "-qm", f"work on {answer['item']}", cwd=tree)
 
-    def do_item(self, agent, path="server/a.txt"):
-        answer = self.next(agent)
+    def do_item(self, agent, path="server/a.txt", pair=None):
+        answer = self.next(agent, pair)
         self.work(answer, path)
-        code, out = self.pair("submit", answer["item"], "--agent", agent)
+        code, out = self.pair("submit", answer["item"], "--agent", agent, cwd=self.home(pair))
         assert code == 0, out
         return answer
 
@@ -768,7 +773,7 @@ class Intake(Base):
         self.assertTrue((repo.root / "docs/backlog/briefs/22-thing.md").exists())
 
 
-class Machines(Base):
+class MachineSetup:
     def setUp(self):
         super().setUp()
         self.bin = Path(self.tmp.name) / "bin"
@@ -778,7 +783,7 @@ class Machines(Base):
         fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
         self.checkout = Path(self.tmp.name) / "remote"
 
-    def machine_repo(self, min_free=0):
+    def machine_repo(self, min_free=0, wait_minutes=60):
         extra = textwrap.dedent(f"""
             [machines.mac]
             ssh = "fakehost"
@@ -792,10 +797,16 @@ class Machines(Base):
             run = "grep -q changed other/a.txt && pwd > ran-here"
         """)
         repo = self.repo(extra=extra)
+        top = repo.root / ".backlog-duo.toml"
+        top.write_text(f"machine_wait_minutes = {wait_minutes}\n" + top.read_text())
+        repo.git("commit", "-qam", "machine wait")
         repo.env.update(PATH=f"{self.bin}:{os.environ['PATH']}", SHELL="/bin/sh",
                         GIT_SSH_COMMAND=str(self.bin / "ssh"))
         return repo
 
+
+
+class Machines(MachineSetup, Base):
     def reviewed(self, repo):
         repo.item("one", touches="other/**")
         repo.do_item("claude", "other/a.txt")
@@ -979,7 +990,7 @@ class Reporting(Base):
         self.assertEqual((repo.root / ".git/backlog-duo/state.json").read_text(), state)
 
 
-class Pairs(Base):
+class Pairs(MachineSetup, Base):
     def test_new_pair_creates_branch_home_and_settings(self):
         repo = self.repo()
         top = repo.root / ".backlog-duo.toml"
@@ -1035,6 +1046,63 @@ class Pairs(Base):
         code, out = repo.pair("--pair", "nope", "status")
         self.assertEqual(code, 2)
         self.assertIn("pairs/nope/settings.toml", out["message"])
+
+    def test_two_pairs_with_same_slug_and_agents_stay_separate(self):
+        repo = self.repo()
+        main_before = repo.git("rev-parse", "main")
+        for p, path in (("app", "web/a.txt"), ("backend", "server/a.txt")):
+            repo.new_pair(p)
+            repo.item("one", touches=path, pair=p)
+        for p, path in (("app", "web/a.txt"), ("backend", "server/a.txt")):
+            answer = repo.do_item("claude", path, pair=p)
+            self.assertEqual(answer["branch"], f"pairs/{p}/one")
+            self.assertTrue(answer["worktree"].startswith(str(repo.root / f".backlog-duo-pairs/{p}/")))
+            self.assertEqual(repo.next("codex", pair=p)["action"], "review")
+            self.assertEqual(repo.pair("merge", "one", "--agent", "codex", cwd=repo.home(p))[0], 0)
+        self.assertEqual(repo.git("rev-parse", "main"), main_before)
+        self.assertEqual(repo.git("show", "pair/app:web/a.txt"), "changed")
+        self.assertEqual(repo.git("show", "pair/app:server/a.txt"), "base")
+        self.assertEqual(repo.git("show", "pair/backend:server/a.txt"), "changed")
+
+    def test_pair_ignores_main_backlog_and_default_ignores_pair_backlog(self):
+        repo = self.repo()
+        repo.item("on-main")
+        repo.new_pair("app")                       # branched after on-main was committed
+        repo.item("on-pair", touches="web/**", pair="app")
+        self.assertEqual(repo.next("claude", pair="app")["item"], "on-pair")
+        self.assertEqual(repo.next("claude")["item"], "on-main")
+        _, status = repo.pair("status", cwd=repo.home("app"))
+        self.assertNotIn("on-main", json.dumps(status))
+
+    def test_pair_resolves_from_its_item_worktree(self):
+        repo = self.repo()
+        repo.new_pair("app")
+        repo.item("one", pair="app")
+        answer = repo.next("claude", pair="app")
+        repo.work(answer)
+        code, out = repo.pair("submit", "one", "--agent", "claude", cwd=answer["worktree"])
+        self.assertEqual(code, 0, out)
+
+    def test_default_item_named_like_a_pair_still_claims(self):
+        repo = self.repo()
+        repo.new_pair("app")
+        repo.item("app")
+        self.assertEqual(repo.next("claude")["branch"], "duo/app")
+
+    def test_pair_machine_check_waits_on_the_repo_wide_machine_lock(self):
+        repo = self.machine_repo(wait_minutes=0)
+        repo.pair("setup-machine", "mac")
+        home = repo.new_pair("app")       # copies the machine and the ios check
+        repo.item("one", touches="other/**", pair="app")
+        repo.do_item("claude", "other/a.txt", pair="app")
+        repo.next("codex", pair="app")
+        common = Path(repo.git("rev-parse", "--path-format=absolute", "--git-common-dir"))
+        (common / "backlog-duo").mkdir(exist_ok=True)
+        with open(common / "backlog-duo/machine-mac.lock", "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            code, out = repo.pair("merge", "one", "--agent", "codex", cwd=home)
+        self.assertEqual(code, 3, out)
+        self.assertIn("stayed busy", out["message"])
 
 
 if __name__ == "__main__":
