@@ -16,6 +16,11 @@ Exit codes:
 Live state lives in <git common dir>/backlog-duo/, never in tracked files, so
 claiming an item needs no commit and survives across worktrees. What happened, and
 when, is appended to events.jsonl there; `report` summarizes it.
+
+A pair (`new-pair <p>`) is a separate run on its own branch pair/<p>, with its home
+worktree in <repo root>/.backlog-duo-pairs/<p>/ and its settings and state in
+<git common dir>/backlog-duo/pairs/<p>/. Commands serve the pair named by --pair, else
+the pair whose home holds the current directory, else the default run.
 """
 import argparse
 import contextlib
@@ -38,6 +43,18 @@ BACKLOG_DIR = "docs/backlog"
 # These keep the skill's old name so existing repos and their runs keep working.
 SETTINGS_FILE = ".backlog-duo.toml"
 WORKTREE_DIR = ".backlog-duo-worktrees"
+PAIRS_DIR = ".backlog-duo-pairs"
+LAND_DIR = ".backlog-duo-land"
+PAIR_NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
+MINIMAL_PAIR_SETTINGS = """main_branch = "{branch}"
+no_checks_needed = ["docs/**"]
+
+[agents.claude]
+kind = "claude"
+
+[agents.codex]
+kind = "codex"
+"""
 REMOTE_REF = "refs/heads/backlog-duo-test"
 MARKER = ".git/backlog-duo-checkout"
 ACTIVE = {"in_progress", "needs_review", "reviewing"}
@@ -133,20 +150,70 @@ def areas_overlap(left, right):
     return False
 
 
+def common_dir():
+    return Path(git("rev-parse", "--path-format=absolute", "--git-common-dir"))
+
+
+def repo_root():
+    """The main worktree's path: the first entry git lists."""
+    return Path(parse_worktrees(git("worktree", "list", "--porcelain"))[0]["path"])
+
+
+def default_main(root):
+    """The default run's main branch: from the repo's settings if they parse, else main."""
+    with contextlib.suppress(OSError, tomllib.TOMLDecodeError):
+        return tomllib.loads((root / SETTINGS_FILE).read_text()).get("main_branch", "main")
+    return "main"
+
+
+def resolve_pair(explicit, root):
+    """The pair to serve: the one named, else the one whose home holds the current directory."""
+    if explicit is not None:
+        return explicit
+    try:
+        parts = Path.cwd().resolve().relative_to((root / PAIRS_DIR).resolve()).parts
+    except ValueError:
+        return None
+    return parts[0] if parts else None
+
+
+def pair_state_dir(common, pair):
+    return common / "backlog-duo" / "pairs" / pair
+
+
 class Ctx:
-    def __init__(self):
-        common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
-        self.common = Path(common)
+    def __init__(self, pair=None):
+        self.common = common_dir()
         self.refresh()
-        self.root = Path(self.worktrees[0]["path"])
-        self.state_dir = self.common / "backlog-duo"
-        path = self.root / SETTINGS_FILE
-        if not path.exists():
-            raise Refused(f"no {SETTINGS_FILE} in {self.root}: run first-time setup", code=2)
+        self.pair = pair
+        self.repo_root = Path(self.worktrees[0]["path"])
+        self.repo_state_dir = self.common / "backlog-duo"
+        if pair is None:
+            self.root = self.repo_root
+            self.state_dir = self.repo_state_dir
+            self.settings_path = self.root / SETTINGS_FILE
+            self.backlog_dir = BACKLOG_DIR
+            self.branch_prefix = "duo/"
+            if not self.settings_path.exists():
+                raise Refused(f"no {SETTINGS_FILE} in {self.root}: run first-time setup", code=2)
+        else:
+            if not PAIR_NAME.fullmatch(pair):
+                raise Refused(f"bad pair name {pair!r}: use lowercase letters, digits and hyphens",
+                              code=2)
+            self.root = self.repo_root / PAIRS_DIR / pair
+            self.state_dir = pair_state_dir(self.common, pair)
+            self.settings_path = self.state_dir / "settings.toml"
+            self.backlog_dir = f"{BACKLOG_DIR}/{pair}"
+            self.branch_prefix = f"pairs/{pair}/"
+            if not self.settings_path.exists():
+                raise Refused(f"no pair {pair!r}: {self.settings_path} is missing; run new-pair",
+                              code=2)
+            if not self.root.is_dir():
+                raise Refused(f"pair {pair!r} has no home at {self.root}", code=2)
         try:
-            self.settings = tomllib.loads(path.read_text())
+            self.settings = tomllib.loads(self.settings_path.read_text())
         except tomllib.TOMLDecodeError as err:
-            raise Refused(f"{SETTINGS_FILE}: {err}", code=2)
+            raise Refused(f"{self.settings_path}: {err}", code=2)
         self.main = self.settings.get("main_branch", "main")
         self.agents = self.settings.get("agents", {})
         if len(self.agents) != 2:
@@ -164,6 +231,21 @@ class Ctx:
     def lock_path(self, name):
         self.ensure_dirs()
         return self.state_dir / f"{name}.lock"
+
+    def repo_lock_path(self, name):
+        """A lock every pair and the default run share, such as a test machine's."""
+        self.repo_state_dir.mkdir(parents=True, exist_ok=True)
+        return self.repo_state_dir / f"{name}.lock"
+
+    def pair_names(self):
+        folder = self.repo_state_dir / "pairs"
+        return sorted(d.name for d in folder.glob("*") if (d / "settings.toml").exists())
+
+    def identity(self):
+        found = {"pair": self.pair, "branch": self.main, "home": str(self.root)}
+        if self.pair is None:
+            found["pairs"] = self.pair_names()
+        return found
 
     def ensure_dirs(self):
         (self.state_dir / "logs").mkdir(parents=True, exist_ok=True)
@@ -390,14 +472,22 @@ def areas(item):
     return item.get("touches", []) + item.get("changed", [])
 
 
+def exclude_paths(common, *names):
+    """Keep the skill's folders out of git status in every worktree."""
+    exclude = common / "info" / "exclude"
+    exclude.parent.mkdir(exist_ok=True)
+    existing = exclude.read_text() if exclude.exists() else ""
+    missing = [f"/{name}/" for name in names if f"/{name}/" not in existing.splitlines()]
+    if missing:
+        if existing and not existing.endswith("\n"):
+            existing += "\n"
+        exclude.write_text(existing + "".join(f"{line}\n" for line in missing))
+
+
 def create_worktree(ctx, slug):
     branch, path = f"duo/{slug}", ctx.root / WORKTREE_DIR / slug
     if not any(tree["path"] == str(path) for tree in ctx.worktrees):
-        exclude = ctx.common / "info" / "exclude"
-        exclude.parent.mkdir(exist_ok=True)
-        existing = exclude.read_text() if exclude.exists() else ""
-        if f"/{WORKTREE_DIR}/" not in existing:
-            exclude.write_text(existing + f"/{WORKTREE_DIR}/\n")
+        exclude_paths(ctx.common, WORKTREE_DIR)
         if git_ok("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", cwd=ctx.root):
             git("worktree", "add", "--quiet", str(path), branch, cwd=ctx.root)
         else:
@@ -1199,7 +1289,7 @@ def cmd_doctor(ctx, _args):
         if check.get("machine") and check["machine"] not in ctx.settings.get("machines", {}):
             problems.append(f"check {check.get('name')}: undefined machine {check['machine']!r}")
     if problems:
-        emit({"ok": False, "problems": problems, "warnings": warnings}, 2)
+        emit({"ok": False, "problems": problems, "warnings": warnings, **ctx.identity()}, 2)
     on_main = read_backlog(ctx)
     if not on_main:
         warnings.append(f"no items committed to {BACKLOG_DIR}/ on {ctx.main}")
@@ -1208,12 +1298,72 @@ def cmd_doctor(ctx, _args):
             problem = item_problem(ctx, item, on_main)
             if problem:
                 warnings.append(f"{slug}: {problem}")
-    emit({"ok": True, "problems": [], "warnings": warnings, "agents": ctx.agents})
+    emit({"ok": True, "problems": [], "warnings": warnings, "agents": ctx.agents,
+          **ctx.identity()})
+
+
+def pair_settings_text(base, branch):
+    """Point a copy of the repo's settings at the pair's branch. Returns (text, warnings)."""
+    lines, warnings = base.splitlines(), []
+    top = next((i for i, line in enumerate(lines) if line.lstrip().startswith("[")), len(lines))
+    found = False
+    for i in range(top):
+        if re.match(r"\s*main_branch\s*=", lines[i]):
+            lines[i], found = f'main_branch = "{branch}"', True
+        elif re.match(r"\s*push_after_merge\s*=\s*true\b", lines[i]):
+            lines[i] = "push_after_merge = false"
+            warnings.append("push_after_merge was true in the repo's settings; a pair never "
+                            "pushes its branch, so it is false here")
+    if not found:
+        lines.insert(0, f'main_branch = "{branch}"')
+    return "\n".join(lines) + "\n", warnings
+
+
+def cmd_new_pair(args):
+    name = args.name
+    if not PAIR_NAME.fullmatch(name):
+        raise Refused(f"bad pair name {name!r}: use lowercase letters, digits and hyphens", code=2)
+    root, common = repo_root(), common_dir()
+    source = args.source or default_main(root)
+    branch, home = f"pair/{name}", root / PAIRS_DIR / name
+    folder = pair_state_dir(common, name)
+    settings = folder / "settings.toml"
+    for taken, what in ((git_ok("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", cwd=root),
+                         f"branch {branch}"), (home.exists(), str(home)),
+                        (settings.exists(), str(settings))):
+        if taken:
+            raise Refused(f"pair {name!r} already exists: {what}", code=2)
+    if not git_ok("rev-parse", "--verify", "--quiet", f"{source}^{{commit}}", cwd=root):
+        raise Refused(f"{source!r} is not a branch or commit", code=2)
+    repo_settings = root / SETTINGS_FILE
+    base = (repo_settings.read_text() if repo_settings.exists()
+            else MINIMAL_PAIR_SETTINGS.format(branch=branch))
+    text, warnings = pair_settings_text(base, branch)
+    try:
+        parsed = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as err:
+        raise Refused(f"could not rewrite {repo_settings} for the pair: {err}", code=2)
+    if parsed.get("main_branch") != branch:
+        raise Refused(f"could not set main_branch in the pair's copy of {repo_settings}", code=2)
+    exclude_paths(common, PAIRS_DIR, LAND_DIR, WORKTREE_DIR)
+    proc = run(["git", "worktree", "add", "--quiet", "-b", branch, str(home), source], cwd=root)
+    if proc.returncode:
+        raise Refused(f"could not create {home}: {proc.stderr.strip()}", code=2)
+    folder.mkdir(parents=True, exist_ok=True)
+    settings.write_text(text)
+    emit({"ok": True, "pair": name, "branch": branch, "home": str(home),
+          "settings": str(settings), "warnings": warnings,
+          "next": "do First-time setup against the settings file, from the home"})
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pair", help="the pair to serve; default: from the current directory")
     sub = parser.add_subparsers(dest="command", required=True)
+    new_pair = sub.add_parser("new-pair", help="create a separate pair on its own branch")
+    new_pair.add_argument("name")
+    new_pair.add_argument("--from", dest="source", help="branch to start from; default: main")
+    new_pair.set_defaults(func=None)
     for name, func in (("doctor", cmd_doctor), ("status", cmd_status), ("resume", cmd_resume)):
         sub.add_parser(name).set_defaults(func=func)
     pause = sub.add_parser("pause", help="hold plan-batch items; --now holds every unclaimed item")
@@ -1253,7 +1403,10 @@ def main():
     for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(signum, stop_children)
     try:
-        args.func(Ctx(), args)
+        if args.command == "new-pair":
+            cmd_new_pair(args)
+        else:
+            args.func(Ctx(resolve_pair(args.pair, repo_root())), args)
     except Refused as err:
         emit({"ok": False, "message": str(err), **err.extra}, err.code)
     except TimeoutError as err:

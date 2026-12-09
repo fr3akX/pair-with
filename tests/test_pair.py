@@ -78,10 +78,15 @@ class Repo:
         self.git("add", ".")
         self.git("commit", "-qm", f"add {slug}")
 
-    def pair(self, *args):
-        proc = subprocess.run(["python3", str(HELPER), *args], cwd=self.root, env=self.env,
+    def pair(self, *args, cwd=None):
+        proc = subprocess.run(["python3", str(HELPER), *args], cwd=cwd or self.root, env=self.env,
                               capture_output=True, text=True)
         return proc.returncode, json.loads(proc.stdout)
+
+    def new_pair(self, name):
+        code, out = self.pair("new-pair", name)
+        assert code == 0, out
+        return Path(out["home"])
 
     def next(self, agent):
         return self.pair("next", "--agent", agent)[1]
@@ -972,6 +977,64 @@ class Reporting(Base):
         self.assertEqual(repo.pair("report", "--since", "1h")[1]["merged"], 1)
         self.assertEqual(repo.pair("report", "--since", "soon")[0], 2)
         self.assertEqual((repo.root / ".git/backlog-duo/state.json").read_text(), state)
+
+
+class Pairs(Base):
+    def test_new_pair_creates_branch_home_and_settings(self):
+        repo = self.repo()
+        top = repo.root / ".backlog-duo.toml"
+        top.write_text("push_after_merge = true\n" + top.read_text())   # top-level key, before any table
+        code, out = repo.pair("new-pair", "app")
+        self.assertEqual(code, 0, out)
+        home = repo.root / ".backlog-duo-pairs/app"
+        self.assertEqual(Path(out["home"]), home)
+        self.assertEqual(repo.git("rev-parse", "pair/app"), repo.git("rev-parse", "main"))
+        self.assertEqual(repo.git("symbolic-ref", "HEAD", cwd=home), "refs/heads/pair/app")
+        settings = Path(out["settings"])
+        common = Path(repo.git("rev-parse", "--path-format=absolute", "--git-common-dir"))
+        self.assertEqual(settings, common / "backlog-duo/pairs/app/settings.toml")
+        text = settings.read_text()
+        self.assertIn('main_branch = "pair/app"', text)
+        self.assertIn("push_after_merge = false", text)
+        self.assertTrue(out["warnings"])          # push_after_merge was forced off
+        self.assertEqual(repo.git("status", "--porcelain"), "M .backlog-duo.toml")  # home is excluded
+
+    def test_new_pair_refuses_bad_or_existing_name(self):
+        repo = self.repo()
+        self.assertEqual(repo.pair("new-pair", "App")[0], 2)
+        self.assertEqual(repo.pair("new-pair", "--", "-x")[0], 2)
+        repo.new_pair("app")
+        self.assertEqual(repo.pair("new-pair", "app")[0], 2)
+
+    def test_new_pair_without_repo_settings_writes_minimal_settings(self):
+        repo = self.repo()
+        (repo.root / ".backlog-duo.toml").unlink()
+        repo.git("commit", "-qam", "drop settings")
+        code, out = repo.pair("new-pair", "app")
+        self.assertEqual(code, 0, out)
+        self.assertIn('main_branch = "pair/app"', Path(out["settings"]).read_text())
+
+    def test_pair_resolves_from_home_and_from_flag(self):
+        repo = self.repo()
+        home = repo.new_pair("app")
+        self.assertEqual(repo.pair("status", cwd=home)[0], 0)
+        _, out = repo.pair("doctor", cwd=home)
+        self.assertEqual((out.get("pair"), out.get("branch")), ("app", "pair/app"))
+        _, out = repo.pair("--pair", "app", "doctor")
+        self.assertEqual(out.get("pair"), "app")
+
+    def test_root_still_serves_default_run_with_a_pair_present(self):
+        repo = self.repo()
+        repo.new_pair("app")
+        _, out = repo.pair("doctor")
+        self.assertIsNone(out.get("pair"))
+        self.assertEqual(out.get("pairs"), ["app"])
+
+    def test_unknown_pair_is_a_setup_error(self):
+        repo = self.repo()
+        code, out = repo.pair("--pair", "nope", "status")
+        self.assertEqual(code, 2)
+        self.assertIn("pairs/nope/settings.toml", out["message"])
 
 
 if __name__ == "__main__":
