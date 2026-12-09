@@ -1,6 +1,6 @@
 ---
 name: pair-with
-description: Use when the user says "pair with codex" or "pair with claude", with or without a model and effort such as "pair with codex astra high", or "pair on issue N" or "work the backlog in parallel", when two coding agents should work through a repo's backlog or a GitHub issue in parallel without duplicating work, or when an agent has been started to join a pair run under a given agent name.
+description: Use when the user says "pair with codex" or "pair with claude", with or without a model and effort such as "pair with codex astra high", or "pair on issue N" or "work the backlog in parallel", or names a separate pair such as "pair with codex on app", "start a second pair" or "land the app pair", when two coding agents should work through a repo's backlog or a GitHub issue in parallel without duplicating work, or when an agent has been started to join a pair run under a given agent name.
 ---
 
 # Pair
@@ -18,16 +18,18 @@ Two agents share one backlog. Each builds items, and each reviews what the other
 - Merging any way other than `pair.py merge`, or editing `main` directly.
 - Working on an item `pair.py next` did not give you.
 - Everything listed in `off_limits` in the JSON from `next`. Follow `repo_notes` from the same JSON.
+- In a pair, another pair's home, branch, state or agents.
+- Running `pair.py land`, or committing in `.backlog-duo-land/`, unless the user asked to land.
 
 ## Starting a run
 
-You are the first agent unless your prompt names you as joining a run.
+You are the first agent unless your prompt names you as joining a run. If the user named a pair, read **Pairs** first: everything below then applies to that pair.
 
 1. Run `pair.py doctor`. If it reports no settings file, do **First-time setup**, then run it again.
 2. If `doctor` reports `problems`, show them to the user and stop. Show `warnings` too, then continue. If it reports it can't write to the git directory, see **Permissions**.
 3. If the user named an issue or described work that has no items yet, do **Turning an issue into items**, then run `doctor` again. If they named an outcome with no fixed end, such as reaching parity, also do **Running toward a goal**. If they named no work and the backlog has no items, ask what to work on.
 4. Your agent name is the settings key whose `kind` matches you (`claude` or `codex`). If the user asked to pair with your own kind, tell them a run needs one of each, and stop.
-5. Close the previous run's agents, then start the other agent. If `HC_TERMINAL_ID` isn't set, stop and tell the user this skill must be started inside a herdr-core terminal. Every agent of a run carries two labels: `pair.agent=<name>` and `pair.repo=<git common dir>`, so agents of other repos and other machines are never mistaken for this run's. Any agent of this repo is addressed as `$(hc ls --json --label pair.agent=<name> --label pair.repo="$R" | jq -r '.terminals[0].address')`, written `<address of name>` below, with `R=$(git rev-parse --path-format=absolute --git-common-dir)`.
+5. Close the previous run's agents, then start the other agent. If `HC_TERMINAL_ID` isn't set, stop and tell the user this skill must be started inside a herdr-core terminal. Every agent of a run carries two labels: `pair.agent=<name>` and `pair.repo=<git common dir>`, so agents of other repos and other machines are never mistaken for this run's, and a third, `pair.run=<run>`, where `<run>` is the pair's name or `default`, so one pair never touches another's agents. Any agent of this run is addressed as `$(hc ls --json --label pair.agent=<name> --label pair.repo="$R" --label pair.run=<run> | jq -r '.terminals[0].address')`, written `<address of name>` below, with `R=$(git rev-parse --path-format=absolute --git-common-dir)`. Its `hc` name, written `<hc name>` below, is `pair-<name>` in the default run and `pair-<p>-<name>` in pair `<p>`.
 
    **Close the previous run's agents first.** Each run gets a fresh other agent and, if asked for, a fresh supervisor. One left from an earlier run in this repo is closed, never kept beside the new one or renamed. For the other agent's name and `supervisor`, look up `<address of name>`. If one is found and `pair.py status` shows nothing `active`, close it with `hc kill <address>` and then `hc rm <address>`. If `status` shows work `active`, the earlier run isn't over: stop and tell the user.
 
@@ -35,12 +37,38 @@ You are the first agent unless your prompt names you as joining a run.
    ```bash
    R=$(git rev-parse --path-format=absolute --git-common-dir)
    L=$(hc get "$HC_TERMINAL_ID" | jq -r '"--label herdr.space=\(.labels["herdr.space"]) --label herdr.tab=\(.labels["herdr.tab"])"')
-   hc label "$HC_TERMINAL_ID" pair.agent=<your name> pair.repo="$R"
-   hc run --bg --no-parent --keep --name pair-<name> --cwd "$PWD" --label pair.agent=<name> --label pair.repo="$R" $L -- <kind> <args> "Use the pair-with skill. You are joining a run as agent '<name>'. Go straight to The loop."
+   hc label "$HC_TERMINAL_ID" pair.agent=<your name> pair.repo="$R" pair.run=<run>
+   hc run --bg --no-parent --keep --name <hc name> --cwd "$PWD" --label pair.agent=<name> --label pair.repo="$R" --label pair.run=<run> $L -- <kind> <args> "Use the pair-with skill. You are joining a run as agent '<name>'. Go straight to The loop."
    ```
-   Always use the name `pair-<name>`, never a variant of it. Don't wait for it: you start working straight away too. If `hc run` fails or `hc get pair-<name>` doesn't show it `live`, stop and tell the user.
+   In a pair, `$PWD` is the pair's home, and the prompt says "You are joining pair '<p>' as agent '<name>'." instead. Always use `<hc name>`, never a variant of it. Don't wait for it: you start working straight away too. If `hc run` fails or `hc get <hc name>` doesn't show it `live`, stop and tell the user.
 6. If the user asked for a supervisor, such as "pair with codex astra high, supervised", start it as **Supervising a run** describes. Older requests may say "watched"; treat them the same.
 7. Go to **The loop**.
+
+## Pairs
+
+A pair is a separate run in the same repo, such as one on the app and one on the backend. It has its own branch, worktree, settings, backlog, state, agents and supervisor, and it never sees another pair's work. Its work reaches the main branch only when the user asks to land it.
+
+| | Pair `<p>` |
+|---|---|
+| Branch it builds on | `pair/<p>` |
+| Home worktree | `.backlog-duo-pairs/<p>/` at the repo root |
+| Settings | the `settings` path `new-pair` prints, in the git common dir; edited in place, never committed |
+| Items and briefs | `docs/backlog/<p>/` and `docs/backlog/<p>/briefs/`, committed on `pair/<p>` |
+
+**Starting one.** When the user names a pair, such as "pair with codex on app", `cd` to its home. If it doesn't exist, run `pair.py new-pair <p>`. It creates the branch and home from the main branch and copies the repo's settings, pointed at `pair/<p>`. Then do **First-time setup** against the settings file it prints, from the home, with the user's approval. Then follow **Starting a run** from the home.
+
+**Inside a pair**, pass `--pair <p>` to every `pair.py` call. Wherever this skill says the main branch, read `pair/<p>`. Wherever it says `docs/backlog/`, read `docs/backlog/<p>/`, including `plan-batch` items' `touches: docs/backlog/<p>/**`. The supervisor's log is `<git common dir>/backlog-duo/pairs/<p>/supervisor.log`.
+
+**Landing.** Only when the user asks to land a pair, run `pair.py land --pair <p>` with the user present. It takes a snapshot of `pair/<p>`, merges it into the main branch in `.backlog-duo-land/` inside the home, runs the checks the change triggers, and fast-forwards the main branch. The pair's agents keep working while it does, and it doesn't push. Exit codes:
+
+| Exit | Meaning | Do this |
+|---|---|---|
+| 0 | Landed, or `nothing_to_land` | Tell the user what landed and which items were `in_flight` and so weren't included |
+| 1 | A check failed | Fix it with commits in `.backlog-duo-land/`, then land again |
+| 5 | Conflict, or the main branch moved | Resolve `conflicts` with the user and commit in `.backlog-duo-land/`, then land again. Without conflicts, land again |
+| 7 | Another landing of this pair is running | Wait for it |
+
+Fixes made while landing reach the main branch but not `pair/<p>`, and the pair never gets the main branch's other changes. Tell the user so when a landing needed fixes.
 
 ## Choosing the other agent
 
@@ -63,9 +91,9 @@ Do this alone, with the user present, before the other agent starts. Once the ru
 
 **2. Settle what's open.** List every point where a builder would have to guess and a wrong guess would matter. Answer what the repo can answer. Ask the user about the rest, most important first, one question per message, each with your recommended answer and the reason for it. Stop when nothing important is left. If the user says "use your judgment", take your recommendations and mark them as your calls in the brief.
 
-**3. Write the brief** at `docs/backlog/briefs/<issue>-<topic>.md`: the goal, what's out of scope, each decision and who made it, and what done looks like. Name anything agents can't verify, such as a real-world test, as work left for the user.
+**3. Write the brief** at `docs/backlog/briefs/<issue>-<topic>.md` (`docs/backlog/<p>/briefs/` in a pair): the goal, what's out of scope, each decision and who made it, and what done looks like. Name anything agents can't verify, such as a real-world test, as work left for the user.
 
-**4. Split it into items** in `docs/backlog/`, using the format below, with `issue: <n>` on each. Every item must:
+**4. Split it into items** in `docs/backlog/` (`docs/backlog/<p>/` in a pair), using the format below, with `issue: <n>` on each. Every item must:
 
 - leave the main branch working when it merges alone, with its own tests
 - be small enough for one agent to build and another to review in one sitting
@@ -76,7 +104,7 @@ Put shared foundations first and use `depends` for anything needing them. Prefer
 
 **5. Get approval.** Show the user the decisions and a table of items with what each covers, what it depends on, and which can run at the same time. Change what they ask for. Don't start without a yes.
 
-**6. Commit.** Approval covers one commit on the main branch holding only the brief and item files. Stage those exact paths. If you're not on the main branch or anything else is already staged, stop and ask. Don't push.
+**6. Commit.** Approval covers one commit on the main branch (`pair/<p>`, in the home, in a pair) holding only the brief and item files. Stage those exact paths. If you're not on the main branch or anything else is already staged, stop and ask. Don't push.
 
 Comment on, label, or close an issue only if the user asks.
 
@@ -84,8 +112,8 @@ Comment on, label, or close an issue only if the user asks.
 
 The run keeps itself going by making the last item of each batch plan the next batch. The approved commit holds the following:
 
-- **A brief** at `docs/backlog/briefs/goal-<topic>.md`: the goal, how progress is measured, the test for done, and what only the user can do.
-- **An item** `plan-batch-<n>`, with `touches: docs/backlog/**`, naming that brief and depending on every other item in the batch.
+- **A brief** at `docs/backlog/briefs/goal-<topic>.md` (`docs/backlog/<p>/briefs/` in a pair): the goal, how progress is measured, the test for done, and what only the user can do.
+- **An item** `plan-batch-<n>`, with `touches: docs/backlog/**` (`docs/backlog/<p>/**` in a pair), naming that brief and depending on every other item in the batch.
 
 **Building a `plan-batch-<n>` item.** Measure progress from the repo's evidence, then do the first of these that applies:
 
@@ -262,7 +290,7 @@ A supervisor is an optional third agent that keeps an unattended run moving. It 
 ```bash
 L=$(hc get "$HC_TERMINAL_ID" | jq -r '"--label herdr.space=\(.labels["herdr.space"]) --label herdr.tab=\(.labels["herdr.tab"])"')
 R=$(git rev-parse --path-format=absolute --git-common-dir)
-hc run --bg --no-parent --keep --name pair-supervisor --cwd "$PWD" --label pair.agent=supervisor --label pair.repo="$R" $L -- claude <supervisor args> "/loop <every_minutes>m Use the pair-with skill as this run's supervisor. Do one round of Supervising a run."
+hc run --bg --no-parent --keep --name <hc name of supervisor> --cwd "$PWD" --label pair.agent=supervisor --label pair.repo="$R" --label pair.run=<run> $L -- claude <supervisor args> "/loop <every_minutes>m Use the pair-with skill as this run's supervisor. Do one round of Supervising a run."
 ```
 
 **One round.** The supervisor acts on its own, so it never asks a question or waits for an answer.
@@ -289,7 +317,7 @@ hc run --bg --no-parent --keep --name pair-supervisor --cwd "$PWD" --label pair.
    When a goal batch closes, also record each agent's idle hours in it (`waited_hours` for that span) and whether it had the lookahead items **Closing checks** asks for.
 5. **Forecast usage.** Read each agent's usage from its pane, such as the weekly percentage left in Codex's footer or a limit message in Claude's, and log it. From the log, work out how much a batch uses. Tell the user once each when an agent falls below 15% and 10%, and when the forecast shows it running out before the current batch's closing check and plan merge. Running out pauses that agent until the limit resets, which the user may prefer to plan for.
 6. **Check the result, in a goal run.** When a batch's progress fold merges, log the counts the brief measures. If it adds nothing that counts as done, count the batches in a row without any. From the second such batch on, tell the user, with the units the evidence names as closest to done and what each still lacks. This is separate from the stop rule in **Running toward a goal**, which only looks for batches that verified nothing new.
-7. Append one line to `<git common dir>/backlog-duo/supervisor.log`: the time, merged count, active and open items, each agent's state and usage, what you did, and anything from steps 4 to 6.
+7. Append one line to `<git common dir>/backlog-duo/supervisor.log` (in a pair, `<git common dir>/backlog-duo/pairs/<p>/supervisor.log`): the time, merged count, active and open items, each agent's state and usage, what you did, and anything from steps 4 to 6.
 
 Never run `next`, `submit`, `check`, `merge`, `release`, `escalate` or `requeue`. Never rule on a `needs_you`, `held` or `attention` item. Never edit code, settings, items or state, commit, kill a process, delete anything, start more agents than step 3 allows, or send an agent any text other than the ones step 3 gives.
 
@@ -313,7 +341,9 @@ An agent that stopped because the run is paused isn't stalled. Never run `pause`
 | "This failing check is unrelated to the change" | The merge will still refuse. Fix it or escalate |
 | "I'll run the full check before submitting, to be safe" | The merge runs it. Test what you changed and submit |
 | "I'll narrow the check so this merge goes faster" | Never. Narrow your own test runs, not the gate |
-| "The old agent is still there, I'll start the new one as `pair-<name>-2`" | Close the old one with `hc kill` and `hc rm`, then start `pair-<name>` |
+| "The old agent is still there, I'll start the new one as `pair-<name>-2`" | Close the old one with `hc kill` and `hc rm`, then start `<hc name>` |
+| "The pair's backlog is empty, I'll land it" | Only the user decides when a pair lands |
+| "The other pair's agent looks stuck, I'll nudge it" | Never touch another pair. Tell the user |
 | "A small direct commit to main is fine" | Only `pair.py merge` lands work |
 | "The Mac needs disk space, I'll clear old builds" | Delete nothing. Low disk goes to the user |
 | "As the supervisor, I can settle this escalation" | Never. The supervisor unblocks; decisions stay with the user |
