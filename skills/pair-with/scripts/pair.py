@@ -9,7 +9,7 @@ Exit codes:
   2  bad settings, usage, or setup
   3  test machine unavailable (item is held and retried later)
   4  test machine low on disk (item goes to needs_you)
-  5  rebase conflict, or main moved: resolve if needed, then run merge again
+  5  rebase or land conflict, or main moved: resolve if needed, then run merge or land again
   6  main could not be updated (item goes to needs_you)
   7  an earlier run of this command is still going: try again later
 
@@ -250,9 +250,9 @@ class Ctx:
     def ensure_dirs(self):
         (self.state_dir / "logs").mkdir(parents=True, exist_ok=True)
 
-    def main_worktree(self):
+    def main_worktree(self, branch=None):
         for tree in self.worktrees:
-            if tree.get("branch") == f"refs/heads/{self.main}":
+            if tree.get("branch") == f"refs/heads/{branch or self.main}":
                 return tree["path"]
         return None
 
@@ -615,10 +615,11 @@ def cmd_next(ctx, args):
         time.sleep(min(POLL_SECONDS, max(0.1, deadline - time.monotonic())))
 
 
-def changed_files(ctx, branch):
+def changed_files(ctx, branch, base=None, cwd=None):
     # --no-renames: a rename must count as both paths, or moving code out of a
     # checked area into an exempt one would look like it needs no check.
-    out = git("diff", "--no-renames", "--name-only", f"{ctx.main}...{branch}", cwd=ctx.root)
+    out = git("diff", "--no-renames", "--name-only", f"{base or ctx.main}...{branch}",
+              cwd=cwd or ctx.root)
     return [p for p in out.splitlines() if p]
 
 
@@ -829,11 +830,11 @@ def changed_by_check(worktree, sha):
     return None
 
 
-def run_checks(ctx, slug, item, agent=None):
+def run_checks(ctx, slug, item, agent=None, base=None):
     """Return (exit_code, report). Fails closed on files no check or exemption covers."""
     worktree = item["worktree"]
     sha = git("rev-parse", "HEAD", cwd=worktree)
-    changed = [p for p in changed_files(ctx, item["branch"])
+    changed = [p for p in changed_files(ctx, item["branch"], base, cwd=worktree)
                if not p.startswith(f"{ctx.backlog_dir}/")]
     checks = ctx.settings.get("checks", [])
     exempt = ctx.settings.get("no_checks_needed", [])
@@ -934,33 +935,34 @@ def cmd_check(ctx, args):
     emit(report, code)
 
 
-def update_main(ctx, sha):
+def update_main(ctx, sha, branch=None):
     """Fast-forward main to exactly the tested commit. Returns (exit_code, message)."""
+    branch = branch or ctx.main
     ctx.refresh()
-    tree = ctx.main_worktree()
-    if not on_main_tip_or_behind(ctx, sha):
+    tree = ctx.main_worktree(branch)
+    if not on_main_tip_or_behind(ctx, sha, branch):
         return 5, "main moved during the merge; run merge again"
     if tree:
         # Re-read at the last moment: the user may have switched branches during the checks.
-        if git("symbolic-ref", "HEAD", cwd=tree) != f"refs/heads/{ctx.main}":
+        if git("symbolic-ref", "HEAD", cwd=tree) != f"refs/heads/{branch}":
             return 5, f"{tree} changed branch during the merge; run merge again"
         proc = run(["git", "merge", "--quiet", "--ff-only", "--no-overwrite-ignore", sha], cwd=tree)
         if proc.returncode:
-            if not on_main_tip_or_behind(ctx, sha):
+            if not on_main_tip_or_behind(ctx, sha, branch):
                 return 5, "main moved during the merge; run merge again"
             return 6, f"could not update main in {tree}: {proc.stderr.strip() or proc.stdout.strip()}"
     else:
-        old = git("rev-parse", f"refs/heads/{ctx.main}", cwd=ctx.root)
-        if not git_ok("update-ref", f"refs/heads/{ctx.main}", sha, old, cwd=ctx.root):
+        old = git("rev-parse", f"refs/heads/{branch}", cwd=ctx.root)
+        if not git_ok("update-ref", f"refs/heads/{branch}", sha, old, cwd=ctx.root):
             return 5, "main moved during the merge; run merge again"
-    if git("rev-parse", f"refs/heads/{ctx.main}", cwd=ctx.root) != sha:
+    if git("rev-parse", f"refs/heads/{branch}", cwd=ctx.root) != sha:
         return 6, f"main is not at the tested commit {sha} after the update"
     return 0, ""
 
 
-def on_main_tip_or_behind(ctx, sha):
+def on_main_tip_or_behind(ctx, sha, branch=None):
     """True if main can fast-forward to sha."""
-    return git_ok("merge-base", "--is-ancestor", ctx.main, sha, cwd=ctx.root)
+    return git_ok("merge-base", "--is-ancestor", branch or ctx.main, sha, cwd=ctx.root)
 
 
 def rebase_in_progress(worktree):
@@ -1061,6 +1063,83 @@ def cmd_merge(ctx, args):
             code, report = merge_locked(ctx, args)
     log_event(ctx, "merge_attempt", item=args.slug, agent=args.agent, exit=code,
            lock_wait=round(started - asked), seconds=round(time.time() - started))
+    emit(report, code)
+
+
+def is_ancestor(ref, of, cwd):
+    return git_ok("merge-base", "--is-ancestor", ref, of, cwd=cwd)
+
+
+def land_locked(ctx, target, land):
+    """Merge the pair's snapshot into target in the land worktree, check it, fast-forward target."""
+    with state(ctx) as st:
+        landing = st.get("landing")
+        if not landing:
+            snapshot = git("rev-parse", f"refs/heads/{ctx.main}", cwd=ctx.root)
+            if is_ancestor(snapshot, target, ctx.repo_root):
+                return 0, {"ok": True, "nothing_to_land": True, "into": target}
+            landing = st["landing"] = {"sha": snapshot, "worktree": str(land),
+                                       "started_at": time.time(), "checks": {}}
+        landing = json.loads(json.dumps(landing))
+    if not land.is_dir():
+        git("worktree", "prune", cwd=ctx.repo_root)
+        git("worktree", "add", "--quiet", "--detach", str(land), target, cwd=ctx.repo_root)
+
+    if git_ok("rev-parse", "-q", "--verify", "MERGE_HEAD", cwd=land):
+        conflicts = git("diff", "--name-only", "--diff-filter=U", cwd=land).splitlines()
+        if conflicts:
+            return 5, {"ok": False, "conflicts": conflicts, "worktree": str(land),
+                       "message": f"resolve the conflicts in {land} and commit, then land again"}
+        return 5, {"ok": False, "worktree": str(land),
+                   "message": f"commit the merge in {land}, then land again"}
+    require_clean(land)
+    for ref, message in ((landing["sha"], f"Land pair {ctx.pair}"),
+                         (target, f"Merge {target} into landing of pair {ctx.pair}")):
+        if is_ancestor(ref, "HEAD", land):
+            continue
+        proc = run(["git", "merge", "--quiet", "--no-ff", "--no-edit", "-m", message, ref], cwd=land)
+        if proc.returncode:
+            conflicts = git("diff", "--name-only", "--diff-filter=U", cwd=land).splitlines()
+            if conflicts:
+                message = f"resolve the conflicts in {land} and commit, then land again"
+            else:
+                message = proc.stderr.strip() or proc.stdout.strip()
+            return 5, {"ok": False, "conflicts": conflicts, "worktree": str(land),
+                       "message": message}
+
+    item = {"worktree": str(land), "branch": "HEAD", "checks": landing["checks"]}
+    code, report = run_checks(ctx, "land", item, base=target)
+    with state(ctx) as st:
+        if st.get("landing"):
+            st["landing"]["checks"] = item["checks"]
+    if code:
+        report["worktree"] = str(land)
+        return code, report
+
+    with file_lock(ctx.repo_lock_path("merge"), timeout=wait_limit(ctx), inherit=True):
+        code, message = update_main(ctx, report["sha"], branch=target)
+    if code:
+        report.update(ok=False, message=message, worktree=str(land))
+        return code, report
+
+    warnings = []
+    if not git_ok("worktree", "remove", str(land), cwd=ctx.repo_root):
+        warnings.append(f"left the land worktree in place: {land}")
+    with state(ctx) as st:
+        st.pop("landing", None)
+        in_flight = sorted(s for s, i in st["items"].items() if i["status"] in ACTIVE)
+    log_event(ctx, "land", sha=report["sha"], snapshot=landing["sha"], into=target)
+    return 0, {"ok": True, "landed": report["sha"], "snapshot": landing["sha"], "into": target,
+               "in_flight": in_flight, "ran": report["ran"], "skipped": report["skipped"],
+               "warnings": warnings}
+
+
+def cmd_land(ctx, _args):
+    if ctx.pair is None:
+        raise Refused("land needs a pair: run it from the pair's home or pass --pair", code=2)
+    target = default_main(ctx.repo_root)
+    with file_lock(ctx.lock_path("land"), timeout=wait_limit(ctx), inherit=True):
+        code, report = land_locked(ctx, target, ctx.root / LAND_DIR)
     emit(report, code)
 
 
@@ -1365,7 +1444,8 @@ def main():
     new_pair.add_argument("name")
     new_pair.add_argument("--from", dest="source", help="branch to start from; default: main")
     new_pair.set_defaults(func=None)
-    for name, func in (("doctor", cmd_doctor), ("status", cmd_status), ("resume", cmd_resume)):
+    for name, func in (("doctor", cmd_doctor), ("status", cmd_status), ("resume", cmd_resume),
+                       ("land", cmd_land)):
         sub.add_parser(name).set_defaults(func=func)
     pause = sub.add_parser("pause", help="hold plan-batch items; --now holds every unclaimed item")
     pause.add_argument("--now", action="store_true")

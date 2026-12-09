@@ -1105,5 +1105,97 @@ class Pairs(MachineSetup, Base):
         self.assertIn("stayed busy", out["message"])
 
 
+class Landing(Base):
+    def merged_pair(self, repo, p="app"):
+        home = repo.new_pair(p)
+        repo.item("one", pair=p)
+        repo.do_item("claude", "server/a.txt", pair=p)
+        repo.next("codex", pair=p)
+        code, out = repo.pair("merge", "one", "--agent", "codex", cwd=home)
+        assert code == 0, out
+        return home
+
+    def test_land_merges_snapshot_into_main_with_main_first(self):
+        repo = self.repo()
+        home = self.merged_pair(repo)
+        old_main = repo.git("rev-parse", "main")
+        code, out = repo.pair("land", cwd=home)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(repo.git("rev-parse", "main"), out["landed"])
+        self.assertEqual(repo.git("rev-parse", "main^1"), old_main)
+        self.assertEqual(repo.git("rev-parse", "main^2"), repo.git("rev-parse", "pair/app"))
+        self.assertEqual(out["ran"], ["server"])
+        self.assertFalse((home / ".backlog-duo-land").exists())
+
+    def test_land_while_pair_has_work_in_progress(self):
+        repo = self.repo()
+        home = self.merged_pair(repo)
+        repo.item("two", touches="web/**", pair="app")
+        answer = repo.next("claude", pair="app")
+        pair_tip = repo.git("rev-parse", "pair/app")
+        code, out = repo.pair("land", cwd=answer["worktree"])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["in_flight"], ["two"])
+        self.assertEqual(repo.git("rev-parse", "pair/app"), pair_tip)
+        self.assertEqual(repo.git("symbolic-ref", "HEAD", cwd=home), "refs/heads/pair/app")
+
+    def test_land_with_nothing_new_changes_nothing(self):
+        repo = self.repo()
+        home = self.merged_pair(repo)
+        self.assertEqual(repo.pair("land", cwd=home)[0], 0)
+        landed = repo.git("rev-parse", "main")
+        code, out = repo.pair("land", cwd=home)
+        self.assertEqual((code, out.get("nothing_to_land")), (0, True))
+        self.assertEqual(repo.git("rev-parse", "main"), landed)
+
+    def test_land_conflict_stops_then_finishes_after_resolution(self):
+        repo = self.repo()
+        home = self.merged_pair(repo)
+        (repo.root / "server/a.txt").write_text("main edit\n")
+        repo.git("commit", "-qam", "main edit")
+        code, out = repo.pair("land", cwd=home)
+        self.assertEqual(code, 5, out)
+        self.assertEqual(out["conflicts"], ["server/a.txt"])
+        land = home / ".backlog-duo-land"
+        (land / "server/a.txt").write_text("resolved\n")
+        repo.git("commit", "-qam", "resolve", cwd=land)
+        code, out = repo.pair("land", cwd=home)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(repo.git("show", "main:server/a.txt"), "resolved")
+
+    def test_land_failed_check_then_fix_in_land_worktree(self):
+        repo = self.repo()
+        home = self.merged_pair(repo)
+        (repo.root / "server/FAIL").write_text("x\n")      # the check fails on this file
+        repo.git("add", ".")
+        repo.git("commit", "-qm", "break")
+        code, out = repo.pair("land", cwd=home)
+        self.assertEqual(code, 1, out)
+        land = home / ".backlog-duo-land"
+        repo.git("rm", "-q", "server/FAIL", cwd=land)
+        repo.git("commit", "-qm", "fix", cwd=land)
+        code, out = repo.pair("land", cwd=home)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(repo.git("ls-tree", "main", "server/FAIL"), "")
+
+    def test_land_retries_after_main_moved(self):
+        repo = self.repo()
+        home = self.merged_pair(repo)
+        (repo.root / "server/FAIL").write_text("x\n")
+        repo.git("add", ".")
+        repo.git("commit", "-qm", "break")
+        self.assertEqual(repo.pair("land", cwd=home)[0], 1)       # leaves the landing in place
+        repo.git("rm", "-q", "server/FAIL")
+        repo.git("commit", "-qm", "main fixed itself")
+        code, out = repo.pair("land", cwd=home)                   # merges the new main, retests
+        self.assertEqual(code, 0, out)
+        self.assertEqual(repo.git("show", "main:server/a.txt"), "changed")
+        self.assertEqual(repo.git("ls-tree", "main", "server/FAIL"), "")
+
+    def test_land_needs_a_pair(self):
+        repo = self.repo()
+        self.assertEqual(repo.pair("land")[0], 2)
+
+
 if __name__ == "__main__":
     unittest.main()
