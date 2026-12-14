@@ -13,11 +13,20 @@ To change what runs next, ask to pause and re-prioritize: the run finishes its c
 - Settings example: `skills/pair-with/references/settings-example.toml`
 - Design: `docs/superpowers/specs/2026-11-02-backlog-duo-design.md`
 
+## supervise-pairs
+
+A second skill, for the session above several pairs: it keeps their sessions moving, answers what is routine and brings you the rest one question at a time, closes each pair once its work is verified in git, and hands out the next work from the plan. Start it by asking a Claude session to watch or unblock the pairs. Where `supervised` above keeps one pair's run moving, this one runs several pairs and single agents, on this machine and others.
+
+- Skill: `skills/supervise-pairs/SKILL.md`
+- The messages it sends (starting a pair, cleanup, a piece for an agent on another machine): `skills/supervise-pairs/prompts.md`
+- Read-only helper (`status`, `wait`, `closable`): `skills/supervise-pairs/scripts/sessions.py`
+
 ## Install
 
 ```bash
 ln -s ~/projects/pair-with/skills/pair-with ~/.claude/skills/pair-with
 ln -s ~/projects/pair-with/skills/pair-with ~/.codex/skills/pair-with
+ln -s ~/projects/pair-with/skills/supervise-pairs ~/.claude/skills/supervise-pairs
 ```
 
 ## Test
