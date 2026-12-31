@@ -138,6 +138,33 @@ class Claiming(Base):
         self.assertEqual(len(holders), 1)
         self.assertEqual({a["action"] for a in answers}, {"implement", "wait"})
 
+    def test_worktree_setup_runs_once_in_a_new_worktree(self):
+        repo = self.repo()
+        settings = repo.root / ".backlog-duo.toml"
+        settings.write_text('worktree_setup = "pwd >> ../../setup-ran"\n' + settings.read_text())
+        repo.git("commit", "-qam", "set worktrees up")
+        repo.item("one")
+        answer = repo.next("claude")
+        self.assertEqual(answer["action"], "implement")
+        self.assertNotIn("warning", answer)
+        self.assertEqual(repo.next("claude")["item"], "one")  # the same item again
+        ran = (repo.root / "setup-ran").read_text().splitlines()
+        self.assertEqual([Path(p).resolve() for p in ran], [Path(answer["worktree"]).resolve()])
+
+    def test_failed_worktree_setup_warns_and_the_item_goes_on(self):
+        repo = self.repo()
+        settings = repo.root / ".backlog-duo.toml"
+        settings.write_text('worktree_setup = "echo no room; exit 7"\n' + settings.read_text())
+        repo.git("commit", "-qam", "set worktrees up")
+        repo.item("one")
+        answer = repo.next("claude")
+        self.assertEqual(answer["action"], "implement")
+        self.assertIn("worktree_setup exited 7", answer["warning"])
+        log = Path(answer["warning"].rsplit("Log: ", 1)[1])
+        self.assertEqual(log.read_text(), "no room\n")
+        repo.work(answer)
+        self.assertEqual(repo.pair("submit", "one", "--agent", "claude")[0], 0)
+
     def test_overlapping_item_waits(self):
         repo = self.repo()
         repo.item("one", touches="server/**")

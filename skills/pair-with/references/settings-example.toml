@@ -8,6 +8,11 @@ max_wait_minutes = 120     # An agent stops after waiting this long for the othe
 machine_wait_minutes = 60  # How long to wait in line for a test machine.
 push_after_merge = false   # true pushes main to origin after every merge.
 
+# Optional. Runs in each new item's worktree before its agent gets it, for at most 5
+# minutes. For what saves the first build work, such as a script that copies compiled
+# dependencies from another worktree. An item goes on without it if it fails.
+# worktree_setup = "scripts/seed-target.sh"
+
 # Changes under these need no check. A changed file that no check and no
 # exemption covers blocks the merge. Patterns: '*' also crosses '/'.
 no_checks_needed = ["docs/**", "*.md"]

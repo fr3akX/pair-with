@@ -67,6 +67,7 @@ SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
 HOLD_SECONDS = 1800
 POLL_SECONDS = 10
 LOG_TAIL_LINES = 40
+SETUP_SECONDS = 300    # The longest worktree_setup may take.
 EXIT_RUN_ACTIVE = 75
 EXIT_NOT_SET_UP = 78
 
@@ -183,6 +184,7 @@ def pair_state_dir(common, pair):
 
 class Ctx:
     def __init__(self, pair=None):
+        self.new_worktrees = []   # (slug, path) of those this call made, for set_up_worktrees.
         self.common = common_dir()
         self.refresh()
         self.pair = pair
@@ -492,7 +494,31 @@ def create_worktree(ctx, slug):
             git("worktree", "add", "--quiet", str(path), branch, cwd=ctx.root)
         else:
             git("worktree", "add", "--quiet", "-b", branch, str(path), ctx.main, cwd=ctx.root)
+        ctx.new_worktrees.append((slug, str(path)))
     return branch, str(path)
+
+
+def set_up_worktrees(ctx, agent):
+    """Run worktree_setup in the worktrees just made. Returns a warning, or None.
+
+    It only saves work, such as by copying compiled dependencies, so an item goes
+    on without it when it fails. Call it without the state lock: it may take a while.
+    """
+    command = ctx.settings.get("worktree_setup")
+    warning = None
+    while command and ctx.new_worktrees:
+        slug, path = ctx.new_worktrees.pop(0)
+        log = ctx.state_dir / "logs" / f"{slug}-worktree-setup.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        started = time.time()
+        with open(log, "w") as out:
+            code = run_group(["timeout", "--kill-after=10", f"{SETUP_SECONDS}s",
+                              "bash", "-c", command], cwd=path, stdout=out).returncode
+        log_event(ctx, "worktree_setup", item=slug, agent=agent, exit=code,
+                  seconds=round(time.time() - started))
+        if code:
+            warning = f"worktree_setup exited {code} in {path}; go on without it. Log: {log}"
+    return warning
 
 
 def item_view(ctx, slug, item, action):
@@ -610,6 +636,9 @@ def cmd_next(ctx, args):
                 if since:
                     log_event(ctx, "wait", agent=args.agent, seconds=round(time.time() - since),
                            ended=answer["action"])
+        warning = set_up_worktrees(ctx, args.agent)
+        if warning:
+            answer["warning"] = warning
         if answer["action"] != "wait" or time.monotonic() >= deadline:
             emit(answer)
         time.sleep(min(POLL_SECONDS, max(0.1, deadline - time.monotonic())))
